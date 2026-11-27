@@ -1,5 +1,10 @@
 # 豆包语音模块
 
+### [⬇ 下载 APK（最新版 v11.0）](https://github.com/yun-TvT/DoubaoVoiceModule/releases/latest)
+
+> 点上面链接 → `Assets` → `DoubaoTtsSaver_v11.apk`
+
+
 自动保存和豆包打电话时，豆包生成的每一条语音。
 
 ## 功能
