@@ -2,7 +2,6 @@ package com.operit.ttssaver;
 
 import java.io.File;
 import java.io.FileWriter;
-import java.lang.reflect.Method;
 import java.text.SimpleDateFormat;
 import java.util.Arrays;
 import java.util.Date;
@@ -15,50 +14,60 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * DoubaoHook v10 —— 实时去重 + 按句自动保存。
+ * DoubaoHook v12 —— 适配豆包 15.9.0 的新音频通道。
  *
- * ===== 前九版失败的原因，最终定位到「重复写入」 =====
+ * ===== 为什么 v11 失效了 =====
  *
- * 实测数据（G 路 2139 个 960 字节包）逐包比对，发现固定规律：
+ * 豆包 15.9.0 把 com.larus.audio.call.play.e 整个类掏空了：
  *
- *     U D D D D D D D D   U D D D D D D D D   U ...
- *     └─ 1 个新包 ──┘    └─ 8 个完全相同的拷贝 ─┘
+ *     public void e(byte[] audio) { }              // 空实现
+ *     public void h(byte[] audio) { }              // 空实现
+ *     public void g(TtsPlayEndType t) { }          // 空实现
+ *     public void onPlayComplete() { }             // 空实现
  *
- * 周期正好 9。block0 与 block1..block8 逐字节差异 = 0.0，
- * 88.9% 的包与前一个包完全相同。
+ * 方法还在，所以 v11 的 hook 能成功挂上（日志显示“挂钩成功”），
+ * 但它们永远不会被调用，所以一个字节都收不到 —— 静默失效。
  *
- * 把每个包都写进文件，等于同一段音频重复 9 遍：
- *   - 语速慢 9 倍
- *   - 9 份相同波形在时间轴叠加，产生梳状滤波 → 金属/电子杂音
+ * ===== 新的音频通道 =====
  *
- * 去重后用真实音频验证：
- *   1026720 样本 → 114240 样本 = 4.76s @24000Hz 单声道
- *   速率核对：447805 B/s ÷ 9 = 49756 B/s ≈ 24000Hz×2B ✓
+ * 反编译 15.9.0 后找到真正干活的类：
  *
- * ===== 本版做法 =====
- * 1. 只取 g([B) 一路（实测 g 与 h 是同一句话的相同内容，取一路避免重复）
- * 2. 每包与「上一个已写入的包」逐字节比对，相同则丢弃
- * 3. 句子边界用豆包自己的语义回调（onPlayComplete / f(TtsPlayEndType)），
- *    不再靠音量阈值猜——去重后静音被压缩了，靠音量判断会失灵
- * 4. 3 秒无新包也强制收尾，保证任何时候文件都是可播放的完整 WAV
+ *     com.larus.audio.call.play.AVInnerPlayerAdapter$linkPlayerCallback$1
+ *         i([B, Z)   -> beforePostProcess   后处理前音频
+ *         d([B, Z)   -> afterPostProcess    后处理后音频 ← 取这个
+ *         b(Z)       -> onStart             开始播放
+ *         k(ZZ)      -> onStop              停止播放
+ *         onPause() / onResume()
+ *
+ * boolean 参数名是 isOuter，与句子边界无关，不参与切句。
+ *
+ * ===== 本版策略 =====
+ * 1. 主钩子：d([B,Z)  拿后处理音频
+ * 2. 副钩子：i([B,Z)  只计数，用于对比排查
+ * 3. 句子边界：b(Z)/onStart 开段，k(ZZ)/onStop 收段
+ * 4. 兜底：3 秒无新包强制收尾
+ * 5. 逐字节去重（15.9.0 仍保留重复包现象）
+ * 6. 30 秒没收到任何包 -> 写警告日志，便于下次快速定位
  */
 public class DoubaoHook implements IXposedHookLoadPackage {
 
     private static final String PKG = "com.larus.nova";
-    private static final String CLS_TTS_LISTENER = "com.larus.audio.call.play.e";
 
-    /** 实测参数：去重后频谱与速率都指向 24000Hz 单声道 16bit。 */
+    /** 新通道：播放器回调内部类 */
+    private static final String CLS_CB =
+            "com.larus.audio.call.play.AVInnerPlayerAdapter$linkPlayerCallback$1";
+    /** 旧通道：15.9.0 已掏空，保留作为低版本兼容 */
+    private static final String CLS_OLD = "com.larus.audio.call.play.e";
+
     private static final int SAMPLE_RATE = 24000;
     private static final int CHANNELS = 1;
-
-    /** 多久没有新数据就强制收尾（毫秒）。 */
     private static final long IDLE_CLOSE_MS = 3000;
+    private static final long NO_DATA_WARN_MS = 30000;
 
     private static volatile boolean inited = false;
     private static volatile File outDir;
     private static volatile File logFile;
 
-    // 当前段的写入状态
     private static WavWriter current = null;
     private static File currentFile = null;
     private static byte[] lastWritten = null;
@@ -66,13 +75,16 @@ public class DoubaoHook implements IXposedHookLoadPackage {
     private static int segNo = 0;
     private static long segSamples = 0;
 
-    // 统计
-    private static long pktG = 0, pktH = 0, dropped = 0, written = 0;
+    private static long pktMain = 0, pktAlt = 0, dropped = 0, written = 0;
+    private static long hookTs = 0;
 
+    // ---------------- 日志 ----------------
     private static synchronized void log(String msg) {
         L.i(msg);
         try {
-            if (logFile == null) logFile = new File("/sdcard/Download/DoubaoTTS_debug.log");
+            if (logFile == null) {
+                logFile = new File("/sdcard/Download/DoubaoTTS_debug.log");
+            }
             String ts = new SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(new Date());
             FileWriter fw = new FileWriter(logFile, true);
             fw.write(ts + "  " + msg + "\n");
@@ -81,6 +93,116 @@ public class DoubaoHook implements IXposedHookLoadPackage {
         }
     }
 
+    // ---------------- 写入 ----------------
+    private static synchronized void openSegment() {
+        if (current != null) return;
+        try {
+            segNo++;
+            String name = String.format(Locale.US, "%03d_%s.wav", segNo,
+                    new SimpleDateFormat("HHmmss", Locale.US).format(new Date()));
+            currentFile = new File(outDir, name);
+            current = new WavWriter(currentFile, SAMPLE_RATE, CHANNELS);
+            current.open();
+            lastWritten = null;
+            segSamples = 0;
+            log("开段 " + name);
+        } catch (Throwable t) {
+            log("开段失败 " + t);
+            current = null;
+        }
+    }
+
+    private static synchronized void closeSegment(String why) {
+        if (current == null) return;
+        try {
+            int ms = current.getDurationMs();
+            current.finish();
+            log("收段 " + (currentFile == null ? "?" : currentFile.getName())
+                    + " " + ms + "ms (" + why + ")");
+        } catch (Throwable t) {
+            log("收段失败 " + t);
+        }
+        current = null;
+        currentFile = null;
+        lastWritten = null;
+        segSamples = 0;
+    }
+
+    /** 主写入：去重 + 写盘。跑在豆包音频线程，只做内存比较和写文件。 */
+    private static long probeCount = 0;
+
+    /** 打印前 30 个包的长度和头字节，用于判定编码格式 */
+    private static void probe(byte[] b, String tag) {
+        if (probeCount >= 30) return;
+        probeCount++;
+        StringBuilder sb = new StringBuilder();
+        int n = Math.min(12, b.length);
+        for (int i = 0; i < n; i++) {
+            sb.append(String.format(Locale.US, "%02X ", b[i]));
+        }
+        log("包特征 #" + probeCount + " [" + tag + "] len=" + b.length + " head=" + sb);
+    }
+
+    private static synchronized void feed(byte[] b, String tag) {
+        if (b == null || b.length == 0) return;
+        lastWriteTs = System.currentTimeMillis();
+        probe(b, tag);
+
+        // 逐字节去重：与上一个“已写入”的包比较，相同则丢弃
+        if (lastWritten != null && lastWritten.length == b.length
+                && Arrays.equals(lastWritten, b)) {
+            dropped++;
+            return;
+        }
+
+        if (current == null) openSegment();
+        if (current == null) return;
+
+        try {
+            current.write(b);
+            written++;
+            segSamples += b.length / 2;
+            if (lastWritten == null || lastWritten.length != b.length) {
+                lastWritten = new byte[b.length];
+            }
+            System.arraycopy(b, 0, lastWritten, 0, b.length);
+        } catch (Throwable t) {
+            log("写入失败 " + t);
+        }
+    }
+
+    // ---------------- 看门狗 ----------------
+    private static void startWatchdog() {
+        Thread th = new Thread(new Runnable() {
+            public void run() {
+                while (true) {
+                    try {
+                        Thread.sleep(1000);
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        long now = System.currentTimeMillis();
+                        if (current != null && lastWriteTs > 0
+                                && now - lastWriteTs > IDLE_CLOSE_MS) {
+                            closeSegment("静默超时");
+                        }
+                        // 挂上后 30 秒仍无任何包 -> 警告一次
+                        if (hookTs > 0 && pktMain == 0 && pktAlt == 0
+                                && now - hookTs > NO_DATA_WARN_MS
+                                && now - hookTs < NO_DATA_WARN_MS + 2000) {
+                            log("警告：挂钩后 30 秒未收到任何音频包，豆包可能又改版了");
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        });
+        th.setDaemon(true);
+        th.start();
+        log("看门狗已启动");
+    }
+
+    // ---------------- Hook ----------------
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) {
         if (!PKG.equals(lp.packageName)) return;
@@ -88,8 +210,10 @@ public class DoubaoHook implements IXposedHookLoadPackage {
             if (inited) return;
             inited = true;
         }
-        log("=== v10 注入 pid=" + android.os.Process.myPid() + " ===");
+        hookTs = System.currentTimeMillis();
+        log("=== v12 注入 pid=" + android.os.Process.myPid() + " ===");
 
+        // 输出目录
         String[] cands = {"/sdcard/Download/DoubaoTTS", "/sdcard/DoubaoTTS"};
         for (String path : cands) {
             File d = new File(path);
@@ -106,166 +230,103 @@ public class DoubaoHook implements IXposedHookLoadPackage {
             }
         }
         if (outDir == null) outDir = new File("/sdcard/Download/DoubaoTTS");
-        log("输出目录 " + outDir.getAbsolutePath() + " 参数 " + SAMPLE_RATE + "Hz/" + CHANNELS + "ch");
+        log("输出目录 " + outDir.getAbsolutePath()
+                + " 参数 " + SAMPLE_RATE + "Hz/" + CHANNELS + "ch");
 
-        hookPlayE(lp);
+        hookNew(lp);
+        hookOld(lp);
         startWatchdog();
     }
 
-    private void hookPlayE(XC_LoadPackage.LoadPackageParam lp) {
+    /** 新通道（15.9.0+） */
+    private void hookNew(XC_LoadPackage.LoadPackageParam lp) {
         Class<?> c;
         try {
-            c = XposedHelpers.findClass(CLS_TTS_LISTENER, lp.classLoader);
+            c = XposedHelpers.findClass(CLS_CB, lp.classLoader);
         } catch (Throwable t) {
-            log("找不到 " + CLS_TTS_LISTENER + ": " + t);
+            log("找不到新通道 " + CLS_CB + ": " + t);
             return;
         }
-        for (final Method m : c.getDeclaredMethods()) {
-            final String n = m.getName();
-            Class<?>[] pt = m.getParameterTypes();
 
-            // ---- 数据通路：g([B) / h([B) ----
-            if (pt.length == 1 && pt[0] == byte[].class) {
-                if (!"g".equals(n) && !"h".equals(n)) continue;
-                XposedBridge.hookMethod(m, new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam p) {
-                        try {
+        // 主：afterPostProcess 音频
+        try {
+            XposedHelpers.findAndHookMethod(c, "d", byte[].class, boolean.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam p) {
                             byte[] b = (byte[]) p.args[0];
-                            if (b == null || b.length == 0) return;
-                            if ("g".equals(n)) {
-                                onG(b);
-                            } else {
-                                pktH++;
-                            }
-                        } catch (Throwable t) {
-                            L.w("onG err", t);
+                            pktMain++;
+                            feed(b, "d");
                         }
-                    }
-                });
-                log("  挂钩 play.e." + n + "([B)");
-                continue;
-            }
+                    });
+            log("  挂钩 d([B,Z) 主通道 afterPostProcess");
+        } catch (Throwable t) {
+            log("  挂 d 失败 " + t);
+        }
 
-            // ---- 句子边界：onPlayComplete() / f(TtsPlayEndType) ----
-            boolean isEnd = "onPlayComplete".equals(n);
-            if (!isEnd && pt.length == 1) {
-                String ptn = pt[0].getName();
-                if (ptn.contains("TtsPlayEnd") || ptn.contains("PlayEnd")) isEnd = true;
-            }
-            if (isEnd) {
-                XposedBridge.hookMethod(m, new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam p) {
-                        try {
-                            closeSegment("句末回调 " + n);
-                        } catch (Throwable ignored) {
+        // 副：beforePostProcess 只计数
+        try {
+            XposedHelpers.findAndHookMethod(c, "i", byte[].class, boolean.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam p) {
+                            pktAlt++;
                         }
-                    }
-                });
-                log("  挂钩 play.e." + n + " 句末");
-            }
+                    });
+            log("  挂钩 i([B,Z) 副通道 beforePostProcess（仅计数）");
+        } catch (Throwable t) {
+            log("  挂 i 失败 " + t);
+        }
+
+        // 句子开始
+        try {
+            XposedHelpers.findAndHookMethod(c, "b", boolean.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam p) {
+                            closeSegment("onStart 新句");
+                        }
+                    });
+            log("  挂钩 b(Z) onStart");
+        } catch (Throwable t) {
+            log("  挂 b 失败 " + t);
+        }
+
+        // 句子结束
+        try {
+            XposedHelpers.findAndHookMethod(c, "k", boolean.class, boolean.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam p) {
+                            closeSegment("onStop");
+                        }
+                    });
+            log("  挂钩 k(ZZ) onStop");
+        } catch (Throwable t) {
+            log("  挂 k 失败 " + t);
         }
     }
 
-    /** g 路数据：先做重复包过滤，再写盘。跑在豆包音频线程，只做内存比较+写文件。 */
-    private static synchronized void onG(byte[] b) {
-        pktG++;
-
-        // 核心：与前一个已写入的包逐字节相同则丢弃（豆包每个包重复发 9 次）
-        // 用复用缓冲区避免在音频线程上频繁分配内存
-        if (lastWritten != null && lastWritten.length == b.length
-                && Arrays.equals(lastWritten, b)) {
-            dropped++;
+    /** 旧通道（<15.9.0 兼容，新版本上是空方法不会触发） */
+    private void hookOld(XC_LoadPackage.LoadPackageParam lp) {
+        Class<?> c;
+        try {
+            c = XposedHelpers.findClass(CLS_OLD, lp.classLoader);
+        } catch (Throwable t) {
+            log("旧通道不存在，跳过");
             return;
         }
-
-        if (current == null) openSegment();
-
-        if (current != null) {
-            current.write(b, 0, b.length);
-            segSamples += b.length / (2 * CHANNELS);
-            written++;
-            lastWriteTs = System.currentTimeMillis();
-            if (lastWritten == null || lastWritten.length != b.length) {
-                lastWritten = new byte[b.length];
-            }
-            System.arraycopy(b, 0, lastWritten, 0, b.length);
-        }
-    }
-
-    private static void openSegment() {
-        segNo++;
-        String ts = new SimpleDateFormat("HHmmss", Locale.US).format(new Date());
-        File f = new File(outDir, String.format(Locale.US, "%03d_%s.wav", segNo, ts));
         try {
-            WavWriter w = new WavWriter(f, SAMPLE_RATE, CHANNELS);
-            w.open();
-            current = w;
-            currentFile = f;
-            lastWritten = null;
-            segSamples = 0;
-            lastWriteTs = System.currentTimeMillis();
-            log("开段 " + f.getName());
-        } catch (Throwable t) {
-            log("开段失败 " + t);
-        }
-    }
-
-    private static void closeSegment(String why) {
-        if (current == null) return;
-        long ms = segSamples * 1000L / SAMPLE_RATE;
-        WavWriter w = current;
-        File f = currentFile;
-        current = null;
-        currentFile = null;
-        lastWritten = null;
-        segSamples = 0;
-        boolean ok = false;
-        try {
-            ok = w.finish();
-        } catch (Throwable ignored) {
-        }
-        if (ok) {
-            log("收段 " + f.getName() + " " + ms + "ms (" + why + ")");
-        } else {
-            log("收段(空) 删除 " + f.getName());
-            try {
-                f.delete();
-            } catch (Throwable ignored) {
-            }
-        }
-    }
-
-    /** 3 秒没有新数据就收尾，保证文件随时可播。 */
-    private void startWatchdog() {
-        Thread th = new Thread(new Runnable() {
-            @Override
-            public void run() {
-                while (true) {
-                    try {
-                        Thread.sleep(1000);
-                    } catch (InterruptedException e) {
-                        return;
-                    }
-                    try {
-                        synchronized (DoubaoHook.class) {
-                            if (current != null && lastWriteTs > 0
-                                    && System.currentTimeMillis() - lastWriteTs > IDLE_CLOSE_MS) {
-                                closeSegment("静默超时");
-                            }
-                            if (pktG > 0 && pktG % 3000 == 0) {
-                                log("统计 g=" + pktG + " h=" + pktH
-                                        + " 已写=" + written + " 去重丢弃=" + dropped);
-                            }
-                        }
-                    } catch (Throwable ignored) {
-                    }
+            XposedHelpers.findAndHookMethod(c, "e", byte[].class, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam p) {
+                    byte[] b = (byte[]) p.args[0];
+                    if (pktMain == 0) feed(b, "e-old");
                 }
-            }
-        }, "doubao-watchdog");
-        th.setDaemon(true);
-        th.start();
-        log("看门狗已启动");
+            });
+            log("  挂钩旧通道 e([B) 兼容");
+        } catch (Throwable t) {
+            log("  挂旧通道失败 " + t);
+        }
     }
 }
